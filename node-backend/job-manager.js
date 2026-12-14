@@ -34,7 +34,7 @@ class JobManager {
     this.activeBuilds = 0;
   }
 
-  submit({ platform, requirement }) {
+  submit({ platform, requirement, mode = 'live' }) {
     if (this.queue.length + this.activeBuilds >= this.config.maxQueuedBuilds + this.config.maxConcurrentBuilds) {
       const error = new Error('Build queue is full; try again later.');
       error.code = 'BUILD_CAPACITY';
@@ -46,6 +46,7 @@ class JobManager {
       id,
       projectId,
       platform,
+      mode,
       requirement,
       status: 'queued',
       createdAt: new Date().toISOString(),
@@ -66,6 +67,12 @@ class JobManager {
   get(id) {
     const job = this.jobs.get(id);
     return job ? this.toPublic(job) : null;
+  }
+
+  list() {
+    return Array.from(this.jobs.values())
+      .reverse()
+      .map((job) => this.toPublic(job));
   }
 
   stats() {

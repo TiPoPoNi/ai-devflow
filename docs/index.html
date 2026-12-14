@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI DevFlow 2.0 — Autonomous Multi-Agent Development Platform</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-inner">
+      <span class="badge">AI DevFlow 2.0 · Static GitHub Pages Showcase</span>
+      <h1>AI DevFlow 2.0</h1>
+      <p class="subtitle">
+        Autonomous staged Web &amp; Mobile software engineering powered by CrewAI agents, bounded QA repair loops, static browser verification, and deterministic offline orchestration.
+      </p>
+      <div class="hero-actions">
+        <a class="btn primary" href="#simulator">Launch 2.0 Pipeline Simulator</a>
+        <a class="btn secondary" href="#demos">Explore Live Generated Apps</a>
+        <a class="btn ghost" href="https://github.com/TiPoPoNi/ai-devflow" target="_blank" rel="noopener">View Source on GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="simulator" class="card">
+      <div class="section-head">
+        <div>
+          <h2>Deterministic 2.0 Lifecycle Simulator</h2>
+          <p class="muted">Runs completely in your browser without LLM API calls, mirroring <code>supervisor.py</code> and <code>orchestrator.py</code>.</p>
+        </div>
+        <span id="sim-status" class="pill idle">Ready</span>
+      </div>
+
+      <div class="sim-grid">
+        <form id="sim-form" class="sim-controls">
+          <label for="req-input">Project Requirement</label>
+          <textarea id="req-input" rows="3">Build an interactive task tracker with keyboard shortcuts and local validation.</textarea>
+
+          <div class="control-row">
+            <div>
+              <label>Platform</label>
+              <div class="radio-group">
+                <label class="inline"><input type="radio" name="platform" value="web" checked> Web (7-Stage Supervisor)</label>
+                <label class="inline"><input type="radio" name="platform" value="mobile"> Mobile (4-Stage Expo)</label>
+              </div>
+            </div>
+            <div>
+              <label for="repair-select">Simulation Scenario</label>
+              <select id="repair-select">
+                <option value="pass">Clean First-Pass Validation</option>
+                <option value="fix-1">QA Fails Once → Auto-Fix Succeeds (1/3)</option>
+                <option value="fix-2">QA Fails Twice → Auto-Fix Succeeds (2/3)</option>
+              </select>
+            </div>
+          </div>
+
+          <button type="submit" class="btn primary">Run Deterministic Pipeline</button>
+        </form>
+
+        <div class="sim-output">
+          <div class="metrics-grid">
+            <div class="metric"><span>Overall Status</span><strong id="metric-status">PENDING</strong></div>
+            <div class="metric"><span>Fix Attempts</span><strong id="metric-fixes">0</strong></div>
+            <div class="metric"><span>QA Status</span><strong id="metric-qa">NOT RUN</strong></div>
+            <div class="metric"><span>Code Review</span><strong id="metric-review">NOT RUN</strong></div>
+          </div>
+          <ul id="stage-list" class="stage-list"></ul>
+        </div>
+      </div>
+
+      <div class="log-panel">
+        <h3>Execution Telemetry</h3>
+        <pre id="sim-log">Submit a requirement above to trace each lifecycle stage.</pre>
+      </div>
+    </section>
+
+    <section id="demos" class="card">
+      <div class="section-head">
+        <div>
+          <h2>Live Generated Static Web Applications</h2>
+          <p class="muted">Real static outputs preserved in the repository and playable directly on GitHub Pages.</p>
+        </div>
+      </div>
+
+      <div class="demo-tabs" role="tablist" aria-label="Generated Web Demos">
+        <button type="button" class="tab active" data-demo="demos/counter/index.html" data-title="Simple Counter (QA Verified)">Simple Counter</button>
+        <button type="button" class="tab" data-demo="demos/alternate-counter/index.html" data-title="Alternate Counter Example">Alternate Counter</button>
+        <button type="button" class="tab" data-demo="demos/calculator/index.html" data-title="Simple Calculator">Simple Calculator</button>
+        <button type="button" class="tab" data-demo="demos/todo/index.html" data-title="Simple To-Do List">Simple To-Do</button>
+      </div>
+
+      <div class="preview-bar">
+        <span id="preview-title">Simple Counter (QA Verified)</span>
+        <a id="preview-link" href="demos/counter/index.html" target="_blank" rel="noopener">Open in New Tab ↗</a>
+      </div>
+      <iframe id="demo-frame" title="Generated App Live Preview" src="demos/counter/index.html" loading="lazy"></iframe>
+    </section>
+
+    <section class="grid-two">
+      <article class="card">
+        <h2>AI DevFlow 2.0 Architecture</h2>
+        <ul class="arch-list">
+          <li><strong>Autonomous Supervisor (<code>supervisor.py</code>)</strong>: Executes Requirement → Architecture → Developer → Execute → Validate → Bounded Fix Loop (<code>max_fix_attempts</code>) → Code Review → Deploy.</li>
+          <li><strong>Node.js Build API (<code>node-backend/</code>)</strong>: Express 5 service exposing <code>GET /api/health</code>, <code>POST /api/build</code> (<code>live</code> or <code>demo</code> mode), <code>GET /api/jobs</code>, and <code>GET /api/jobs/:jobId</code>.</li>
+          <li><strong>Flask Local Dashboard (<code>app.py</code>)</strong>: Interactive deterministic runner plus safe read-only preview routes (<code>/api/projects</code>, <code>/preview/&lt;project_id&gt;/</code>).</li>
+          <li><strong>Security &amp; Containment</strong>: Canonical output path enforcement, secret redaction across logs, and zero fabricated URLs on failed builds.</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h2>Run Full Stack Locally</h2>
+        <p class="muted">GitHub Pages hosts this static showcase and demo apps. To run live CrewAI builds, the Flask dashboard, or the Express API:</p>
+        <pre class="code-block">git clone https://github.com/TiPoPoNi/ai-devflow.git
+cd ai-devflow
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# Deterministic CLI / Flask dashboard
+python demo_mode.py
+python app.py
+
+# Node.js REST API (in node-backend/)
+cd node-backend && npm install && npm start</pre>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>AI DevFlow 2.0 · Static GitHub Pages Build · Repository: <a href="https://github.com/TiPoPoNi/ai-devflow" target="_blank" rel="noopener">TiPoPoNi/ai-devflow</a></p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

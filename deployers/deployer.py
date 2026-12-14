@@ -71,7 +71,7 @@ class LocalStaticDeployer(BaseDeployer):
                 ),
             )
         try:
-            port = self.server_manager.start()
+            port = self.server_manager.start(serve_dir=project_dir.parent)
             url = f"http://127.0.0.1:{port}/{project_name}/"
             return DeploymentResult(
                 status=StageStatus.PASS,

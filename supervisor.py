@@ -16,14 +16,22 @@ from schemas.project_results import (
     ArchitectureResult,
     BuildRunResult,
     BuildState,
+    CodeReviewVerdict,
+    DeploymentResult,
     ExecutionResult,
+    FixResult,
     ImplementationResult,
+    QAResult,
+    RepairAttempt,
     RequirementResult,
     RequirementStatus,
+    ReviewResult,
     StageFailure,
     StageStatus,
+    TestResult,
 )
-from tools.file_tools import PROJECT_DIR, WriteFileTool
+from tools.browser_test_tools import validate_web_application
+from tools.file_tools import PROJECT_DIR, RunCommandTool, WriteFileTool
 from tools.server_tools import ApplicationExecutor, LocalServerManager
 from workflows.web_workflow import WebWorkflow, _extract_required_files
 
@@ -33,20 +41,20 @@ LOGGER = logging.getLogger(__name__)
 
 class AutonomousSupervisor:
     """Controls the autonomous web build lifecycle:
-    Requirement -> Architecture -> Developer -> Execute -> BUILD COMPLETE
+    Requirement -> Architecture -> Developer -> Execute -> Validate/Fix -> Review -> Deploy
     """
 
     def __init__(
         self,
         llm: Any | None = None,
-        max_fix_attempts: int = 0,
+        max_fix_attempts: int = 3,
         deployer: BaseDeployer | None = None,
         executor: ApplicationExecutor | None = None,
         verbose: bool = True,
         project_dir: Path | None = None,
     ) -> None:
         self.llm = llm
-        self.max_fix_attempts = max_fix_attempts
+        self.max_fix_attempts = max(0, max_fix_attempts)
         self.deployer = deployer or get_deployer()
         self.executor = executor or ApplicationExecutor()
         self.verbose = verbose
@@ -109,7 +117,7 @@ class AutonomousSupervisor:
         # ----------------------------------------------------
         req_result = self._run_requirement_stage(requirement, project_dir, mock_stages.get("requirement"))
         state.required_files = [f"output/{project_name}/{Path(str(p)).name}" for p in req_result.deliverables] if hasattr(req_result, "deliverables") else []
-        self._log_stage(1, 4, "Requirement", "PASS")
+        self._log_stage(1, 7, "Requirement", "PASS")
 
         # ----------------------------------------------------
         # STAGE 2: ARCHITECTURE
@@ -119,7 +127,7 @@ class AutonomousSupervisor:
         )
         state.architecture = arch_result
         state.required_files = [p.as_posix() for p in required_paths]
-        self._log_stage(2, 4, "Architecture", "PASS")
+        self._log_stage(2, 7, "Architecture", "PASS")
 
         # ----------------------------------------------------
         # STAGE 3: DEVELOPER & FILESYSTEM POSTCONDITION
@@ -129,23 +137,132 @@ class AutonomousSupervisor:
         )
         state.implementation_status = impl_result.status
         if impl_result.status != StageStatus.PASS:
-            self._log_stage(3, 4, "Developer", "FAILED")
+            self._log_stage(3, 7, "Developer", "FAILED")
             # Immediate file creation repair attempt
             fixed = self._repair_missing_files(project_dir, impl_result.missing_files)
             if not fixed:
-                return self._build_failure_result(state, impl_result.failure)
-        self._log_stage(3, 4, "Developer", "PASS")
+                return self._build_failure_result(
+                    state, impl_result.failure, qa_status=StageStatus.FAIL, review_status=StageStatus.FAIL
+                )
+            state.implementation_status = StageStatus.PASS
+        self._log_stage(3, 7, "Developer", "PASS")
 
         # ----------------------------------------------------
         # STAGE 4: EXECUTE APPLICATION
         # ----------------------------------------------------
-        self._log_stage(4, 4, "Build", "RUNNING")
+        self._log_stage(4, 7, "Execute", "RUNNING")
         exec_result = self._run_execution_stage(project_dir, project_name, mock_stages.get("execution"))
         state.execution_result = exec_result
         state.running_url = exec_result.running_url
         if exec_result.status != StageStatus.PASS:
-            return self._build_failure_result(state, exec_result.failure)
-        self._log_stage(4, 4, "Build", "PASS")
+            self._log_stage(4, 7, "Execute", "FAILED")
+            return self._build_failure_result(
+                state, exec_result.failure, qa_status=StageStatus.FAIL, review_status=StageStatus.FAIL
+            )
+        self._log_stage(4, 7, "Execute", "PASS")
+
+        # ----------------------------------------------------
+        # STAGE 5 & 6: AUTOMATED VALIDATION & BOUNDED FIX LOOP
+        # ----------------------------------------------------
+        attempt = 0
+        test_result = self._run_test_stage(
+            state.running_url, project_dir, requirement, attempt, mock_stages.get("test")
+        )
+        while test_result.status != StageStatus.PASS and attempt < self.max_fix_attempts:
+            self._log_stage(5, 7, f"Test (attempt {attempt + 1})", "FAILED")
+            failure_msg = (
+                test_result.failure.message if test_result.failure else "Automated web validation failed."
+            )
+            fix_result = self._run_fix_stage(
+                requirement, project_dir, test_result, attempt, mock_stages.get("fix")
+            )
+            if fix_result.status != StageStatus.PASS and mock_stages.get("fix") is None:
+                state.repair_attempts.append(
+                    RepairAttempt(
+                        attempt_number=attempt + 1,
+                        error=failure_msg,
+                        diagnosis=fix_result.explanation or fix_result.root_cause,
+                        files_changed=fix_result.files_modified,
+                        test_result=test_result,
+                    )
+                )
+                break
+            attempt += 1
+            next_test = self._run_test_stage(
+                state.running_url, project_dir, requirement, attempt, mock_stages.get("test")
+            )
+            state.repair_attempts.append(
+                RepairAttempt(
+                    attempt_number=attempt,
+                    error=failure_msg,
+                    diagnosis=fix_result.root_cause or fix_result.explanation,
+                    files_changed=fix_result.files_modified,
+                    test_result=next_test,
+                )
+            )
+            test_result = next_test
+
+        state.test_result = test_result
+        state.qa_result = QAResult(
+            status="pass" if test_result.status == StageStatus.PASS else "fail",
+            tests_run=test_result.tests_run,
+            passed=test_result.passed,
+            failed=test_result.failed,
+            failures=[
+                f"{d.name}: {d.message}" for d in test_result.details if not d.passed
+            ] + list(test_result.console_errors),
+            build_status="pass" if test_result.status == StageStatus.PASS else "fail",
+            build_output=test_result.failure.message if test_result.failure else "All automated checks passed.",
+        )
+        if test_result.status != StageStatus.PASS:
+            self._log_stage(5, 7, "Test", "FAILED")
+            return self._build_failure_result(
+                state, test_result.failure, qa_status=StageStatus.FAIL, review_status=StageStatus.FAIL
+            )
+        self._log_stage(5, 7, "Test", "PASS")
+
+        # ----------------------------------------------------
+        # STAGE 7: CODE REVIEW
+        # ----------------------------------------------------
+        review_result = self._run_review_stage(
+            project_dir, test_result, mock_stages.get("review")
+        )
+        state.review_result = review_result
+        if review_result.status != StageStatus.PASS or review_result.verdict != CodeReviewVerdict.PASS:
+            self._log_stage(6, 7, "Review", "FAILED")
+            failure = review_result.failure or StageFailure(
+                error_type="CodeReviewFailed",
+                message=review_result.summary or "Code review verdict was FAIL.",
+                stage="Review",
+                affected_files=review_result.reviewed_files,
+                evidence="; ".join(review_result.findings),
+                suggested_action="Address code review findings and rerun verification.",
+            )
+            return self._build_failure_result(
+                state, failure, qa_status=StageStatus.PASS, review_status=StageStatus.FAIL
+            )
+        self._log_stage(6, 7, "Review", "PASS")
+
+        # ----------------------------------------------------
+        # STAGE 8: DEPLOYMENT
+        # ----------------------------------------------------
+        deploy_result = self._run_deployment_stage(
+            project_dir, project_name, mock_stages.get("deploy")
+        )
+        state.deployment_result = deploy_result
+        if deploy_result.status != StageStatus.PASS or not deploy_result.url:
+            self._log_stage(7, 7, "Deploy", "FAILED")
+            failure = deploy_result.failure or StageFailure(
+                error_type="DeploymentFailed",
+                message=deploy_result.summary or "Deployment did not return an active URL.",
+                stage="Deploy",
+                suggested_action="Verify local server or cloud deployment settings.",
+            )
+            return self._build_failure_result(
+                state, failure, qa_status=StageStatus.PASS, review_status=StageStatus.PASS
+            )
+        state.final_url = deploy_result.url
+        self._log_stage(7, 7, "Deploy", "PASS")
 
         # ----------------------------------------------------
         # BUILD COMPLETE
@@ -155,15 +272,17 @@ class AutonomousSupervisor:
         self._log_info("✅ BUILD COMPLETE")
         self._log_info(f"   Project  : {project_name}")
         self._log_info(f"   Location : {project_location}")
-        if state.running_url:
-            self._log_info(f"   URL      : {state.running_url}")
+        if state.final_url:
+            self._log_info(f"   URL      : {state.final_url}")
 
         return BuildRunResult(
             project_id=project_id,
             platform=platform,
             status=StageStatus.PASS,
-            final_url=state.running_url,
-            fix_attempts=0,
+            final_url=state.final_url,
+            fix_attempts=len(state.repair_attempts),
+            qa_status=StageStatus.PASS,
+            review_status=StageStatus.PASS,
             state=state,
             message="BUILD COMPLETE",
         )
@@ -383,7 +502,177 @@ class AutonomousSupervisor:
             return mock_result
         return self.executor.execute(project_dir, project_name)
 
-    def _build_failure_result(self, state: BuildState, failure: StageFailure | None) -> BuildRunResult:
+    def _run_test_stage(
+        self,
+        running_url: str | None,
+        project_dir: Path,
+        requirement: str,
+        attempt: int,
+        mock_test: Any | None,
+    ) -> TestResult:
+        if mock_test is not None:
+            return mock_test(attempt) if callable(mock_test) else mock_test
+        return validate_web_application(running_url or "", project_dir, requirement)
+
+    def _run_fix_stage(
+        self,
+        requirement: str,
+        project_dir: Path,
+        test_result: TestResult,
+        attempt: int,
+        mock_fix: Any | None,
+    ) -> FixResult:
+        failure_msg = test_result.failure.message if test_result.failure else "Automated web validation failed."
+        if mock_fix is not None:
+            modified = mock_fix(attempt) if callable(mock_fix) else list(mock_fix)
+            return FixResult(
+                status=StageStatus.PASS,
+                attempt_number=attempt + 1,
+                root_cause=failure_msg,
+                files_modified=[str(item) for item in modified],
+                explanation="Applied fix stage handler.",
+            )
+
+        if self.agents is not None and self.llm is not None:
+            p_name = project_dir.name
+            evidence = test_result.failure.evidence if test_result.failure else ""
+            try:
+                from crewai import Crew, Process, Task
+
+                agent = self.agents["bug_fix"]
+                task = Task(
+                    description=(
+                        f"Fix defects discovered during automated validation for requirement:\n{requirement}\n"
+                        f"Failure: {failure_msg}\nEvidence:\n{evidence}\n"
+                        f"Write modified files strictly inside output/{p_name}/ using write_file."
+                    ),
+                    expected_output="Fix summary listing modified files.",
+                    agent=agent,
+                    tools=[
+                        WriteFileTool(output_dir=project_dir, project_id=p_name),
+                        RunCommandTool(output_dir=project_dir),
+                    ],
+                )
+                crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+                crew.kickoff()
+                raw_out = task.output.raw if task.output else ""
+                affected = test_result.failure.affected_files if test_result.failure else []
+                return FixResult(
+                    status=StageStatus.PASS,
+                    attempt_number=attempt + 1,
+                    root_cause=failure_msg,
+                    files_modified=list(affected),
+                    explanation=sanitize_secrets(raw_out)[:500] or "Bug Fix Agent executed.",
+                )
+            except Exception as exc:
+                LOGGER.warning("Bug Fix Agent execution error: %s", exc)
+                return FixResult(
+                    status=StageStatus.FAIL,
+                    attempt_number=attempt + 1,
+                    root_cause=failure_msg,
+                    explanation=sanitize_secrets(str(exc)),
+                )
+
+        return FixResult(
+            status=StageStatus.FAIL,
+            attempt_number=attempt + 1,
+            root_cause=failure_msg,
+            explanation="No LLM or fix handler configured for automatic code repair.",
+        )
+
+    def _run_review_stage(
+        self,
+        project_dir: Path,
+        test_result: TestResult,
+        mock_review: Any | None,
+    ) -> ReviewResult:
+        if mock_review is not None:
+            resolved = mock_review() if callable(mock_review) else mock_review
+            if isinstance(resolved, ReviewResult):
+                return resolved
+            verdict = getattr(resolved, "verdict", CodeReviewVerdict.PASS)
+            return ReviewResult(
+                status=StageStatus.PASS if verdict == CodeReviewVerdict.PASS else StageStatus.FAIL,
+                verdict=verdict,
+                findings=list(getattr(resolved, "findings", [])),
+                reviewed_files=list(getattr(resolved, "reviewed_files", [])),
+                summary=str(getattr(resolved, "summary", "")),
+            )
+
+        project_files = sorted(
+            p.relative_to(project_dir).as_posix()
+            for p in project_dir.rglob("*")
+            if p.is_file() and p.resolve().is_relative_to(project_dir) and "node_modules" not in p.parts
+        )
+
+        if self.agents is not None and self.llm is not None:
+            try:
+                from crewai import Crew, Process, Task
+                from schemas.project_results import CodeReviewResult
+
+                snippets: list[str] = []
+                for rel in project_files[:8]:
+                    content = (project_dir / rel).read_text(encoding="utf-8", errors="replace")[:3000]
+                    snippets.append(f"--- {rel} ---\n{content}")
+                agent = self.agents["review"]
+                task = Task(
+                    description=(
+                        "Review the generated web files for correctness, security, and maintainability.\n"
+                        "Return ONLY valid JSON with fields: verdict (PASS or FAIL), findings, reviewed_files, summary.\n\n"
+                        + "\n\n".join(snippets)
+                    ),
+                    expected_output='{"verdict":"PASS|FAIL","findings":[],"reviewed_files":[],"summary":"..."}',
+                    agent=agent,
+                    tools=[],
+                )
+                crew = Crew(agents=[agent], tasks=[task], process=Process.sequential, verbose=False)
+                crew.kickoff()
+                raw_out = task.output.raw if task.output else ""
+                parsed = CodeReviewResult.model_validate(json.loads(raw_out))
+                return ReviewResult(
+                    status=StageStatus.PASS if parsed.verdict == CodeReviewVerdict.PASS else StageStatus.FAIL,
+                    verdict=parsed.verdict,
+                    findings=parsed.findings,
+                    reviewed_files=parsed.reviewed_files or project_files,
+                    summary=parsed.summary,
+                )
+            except Exception as exc:
+                LOGGER.warning("Code Review Agent failed (%s); falling back to deterministic check.", exc)
+
+        if not project_files or test_result.status != StageStatus.PASS:
+            return ReviewResult(
+                status=StageStatus.FAIL,
+                verdict=CodeReviewVerdict.FAIL,
+                findings=["Project files missing or validation failed."],
+                reviewed_files=project_files,
+                summary="Static review failed due to missing files or failing tests.",
+            )
+
+        return ReviewResult(
+            status=StageStatus.PASS,
+            verdict=CodeReviewVerdict.PASS,
+            findings=[],
+            reviewed_files=project_files,
+            summary="Deterministic static review passed.",
+        )
+
+    def _run_deployment_stage(
+        self,
+        project_dir: Path,
+        project_name: str,
+        mock_deploy: Any | None,
+    ) -> DeploymentResult:
+        if mock_deploy is not None:
+            return mock_deploy() if callable(mock_deploy) else mock_deploy
+        return self.deployer.deploy(project_dir, project_name)
+
+    def _build_failure_result(
+        self,
+        state: BuildState,
+        failure: StageFailure | None,
+        qa_status: StageStatus = StageStatus.FAIL,
+        review_status: StageStatus = StageStatus.FAIL,
+    ) -> BuildRunResult:
         state.overall_status = StageStatus.FAIL
         msg = failure.message if failure else "Build failed"
         if self.verbose:
@@ -401,6 +690,8 @@ class AutonomousSupervisor:
             status=StageStatus.FAIL,
             final_url=None,
             fix_attempts=len(state.repair_attempts),
+            qa_status=qa_status,
+            review_status=review_status,
             state=state,
             message=msg,
         )

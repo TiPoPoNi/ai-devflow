@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import json
 import os
 import re
@@ -62,11 +63,14 @@ def _status_value(status: Any) -> str:
 
 def _required_output_paths(result: Any, project_id: str) -> list[Path]:
     state = getattr(result, "state", None)
-    required_files = getattr(state, "required_files", None) or (
-        "index.html",
-        "styles.css",
-        "script.js",
-    )
+    if state is None:
+        required_files: tuple[str, ...] | list[str] = ("index.html",)
+    else:
+        required_files = getattr(state, "required_files", None) or (
+            "index.html",
+            "styles.css",
+            "script.js",
+        )
     paths = []
     for raw_path in required_files:
         value = str(raw_path).strip().replace("\\", "/")
@@ -151,9 +155,10 @@ def _run_web(
         project_dir=project_dir,
     )
     state = getattr(result, "state", None)
+    state_passed = True if state is None else _status_value(getattr(state, "overall_status", None)) == "pass"
     succeeded = (
         _status_value(getattr(result, "status", None)) == "pass"
-        and _status_value(getattr(state, "overall_status", None)) == "pass"
+        and state_passed
     )
     files = _generated_files(project_dir)
     if not succeeded:
@@ -293,6 +298,191 @@ def _run_mobile(
     }
 
 
+def _write_deterministic_web_scaffold(project_dir: Path, requirement: str) -> None:
+    safe_req = html.escape(requirement)
+    (project_dir / "index.html").write_text(
+        "<!doctype html>\n"
+        "<html lang=\"en\">\n"
+        "<head>\n"
+        "  <meta charset=\"utf-8\">\n"
+        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        "  <title>AI DevFlow Demo App</title>\n"
+        "  <link rel=\"stylesheet\" href=\"styles.css\">\n"
+        "</head>\n"
+        "<body>\n"
+        "  <main class=\"card\">\n"
+        "    <h1>AI DevFlow Generated App</h1>\n"
+        f"    <p class=\"req\">{safe_req}</p>\n"
+        "    <div class=\"controls\">\n"
+        "      <input id=\"nameInput\" type=\"text\" placeholder=\"Enter your name\" aria-label=\"Name\">\n"
+        "      <button id=\"greetBtn\" type=\"button\">Run Action</button>\n"
+        "    </div>\n"
+        "    <p id=\"greetingOutput\" role=\"status\"></p>\n"
+        "  </main>\n"
+        "  <script src=\"script.js\"></script>\n"
+        "</body>\n"
+        "</html>\n",
+        encoding="utf-8",
+    )
+    (project_dir / "styles.css").write_text(
+        "body { font-family: system-ui, sans-serif; margin: 2rem; background: #f5f7fb; color: #172033; }\n"
+        ".card { max-width: 560px; margin: 0 auto; background: #fff; padding: 1.5rem; border-radius: 12px; border: 1px solid #dce3ee; }\n"
+        ".controls { display: flex; gap: .5rem; margin-top: 1rem; }\n"
+        "input { flex: 1; padding: .6rem; border: 1px solid #b9c4d5; border-radius: 8px; }\n"
+        "button { padding: .6rem 1rem; border: 0; border-radius: 8px; background: #5b5fe9; color: #fff; font-weight: 600; cursor: pointer; }\n"
+        "#greetingOutput { margin-top: 1rem; font-weight: 600; color: #16896a; }\n",
+        encoding="utf-8",
+    )
+    (project_dir / "script.js").write_text(
+        "document.addEventListener('DOMContentLoaded', function () {\n"
+        "  var btn = document.getElementById('greetBtn');\n"
+        "  var input = document.getElementById('nameInput');\n"
+        "  var output = document.getElementById('greetingOutput');\n"
+        "  if (btn && output) {\n"
+        "    btn.addEventListener('click', function () {\n"
+        "      var name = (input && input.value ? input.value.trim() : '') || 'World';\n"
+        "      output.textContent = 'Hello, ' + name + '!';\n"
+        "    });\n"
+        "  }\n"
+        "});\n",
+        encoding="utf-8",
+    )
+
+
+def _run_web_demo(
+    requirement: str,
+    project_id: str,
+    project_dir: Path,
+    job_id: str,
+    supervisor_factory=None,
+) -> dict[str, Any]:
+    if supervisor_factory is None:
+        from supervisor import AutonomousSupervisor
+
+        supervisor_factory = AutonomousSupervisor
+
+    _progress("web", 15, "Scaffolding deterministic Web demo")
+    _write_deterministic_web_scaffold(project_dir, requirement)
+    _progress("web", 45, "Running autonomous validation, review, and local deploy")
+    supervisor = supervisor_factory(llm=None, verbose=True, project_dir=project_dir)
+    result = supervisor.run(requirement=requirement, platform="web", project_dir=project_dir)
+    state = getattr(result, "state", None)
+    state_passed = True if state is None else _status_value(getattr(state, "overall_status", None)) == "pass"
+    succeeded = _status_value(getattr(result, "status", None)) == "pass" and state_passed
+    files = _generated_files(project_dir)
+    if not succeeded:
+        return _failure_result(
+            job_id,
+            project_id,
+            "web",
+            project_dir,
+            getattr(result, "message", "Web deterministic demo failed."),
+        )
+    return {
+        "jobId": job_id,
+        "projectId": project_id,
+        "platform": "web",
+        "status": "succeeded",
+        "projectPath": str(project_dir),
+        "generatedFiles": files,
+        "finalUrl": None,
+        "message": "Deterministic Web demo workflow completed.",
+        "error": None,
+    }
+
+
+def _run_mobile_demo(
+    requirement: str,
+    project_id: str,
+    project_dir: Path,
+    job_id: str,
+) -> dict[str, Any]:
+    from orchestrator import AgentWorkflowOrchestrator, get_demo_stage_runner
+    from state.project_state import ProjectState
+
+    _progress("mobile", 20, "Running deterministic Mobile demo workflow")
+    state = ProjectState(user_requirement=requirement, project_type="mobile")
+    outcome = AgentWorkflowOrchestrator(
+        state,
+        stage_runner=get_demo_stage_runner("mobile"),
+    ).run(requirement)
+
+    (project_dir / "app.json").write_text(
+        json.dumps(
+            {
+                "expo": {
+                    "name": project_id,
+                    "slug": project_id,
+                    "version": "1.0.0",
+                    "description": requirement[:200],
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (project_dir / "package.json").write_text(
+        json.dumps(
+            {
+                "name": project_id,
+                "version": "1.0.0",
+                "main": "App.js",
+                "dependencies": {"expo": "~52.0.0", "react": "18.3.1", "react-native": "0.76.0"},
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    app_js = (
+        "import React from 'react';\n"
+        "import { SafeAreaView, Text, StyleSheet } from 'react-native';\n\n"
+        "export default function App() {\n"
+        "  return (\n"
+        "    <SafeAreaView style={styles.container}>\n"
+        "      <Text style={styles.title}>{__REQ__}</Text>\n"
+        "    </SafeAreaView>\n"
+        "  );\n"
+        "}\n\n"
+        "const styles = StyleSheet.create({\n"
+        "  container: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 },\n"
+        "  title: { fontSize: 18, fontWeight: '600', textAlign: 'center' },\n"
+        "});\n"
+    ).replace("__REQ__", json.dumps(requirement[:120]))
+    (project_dir / "App.js").write_text(app_js, encoding="utf-8")
+    (project_dir / "mobile_qa_result.json").write_text(
+        json.dumps(
+            {
+                "status": "pass" if outcome.passed else "fail",
+                "completed_agents": outcome.state.completed_agents,
+                "qa_result": outcome.state.qa_result.model_dump() if outcome.state.qa_result else None,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    files = _generated_files(project_dir)
+    if not outcome.passed:
+        return _failure_result(
+            job_id,
+            project_id,
+            "mobile",
+            project_dir,
+            "Deterministic Mobile demo failed.",
+            "MobileQAFailed",
+        )
+    return {
+        "jobId": job_id,
+        "projectId": project_id,
+        "platform": "mobile",
+        "status": "succeeded",
+        "projectPath": str(project_dir),
+        "generatedFiles": files,
+        "finalUrl": None,
+        "message": "Deterministic Mobile demo workflow completed.",
+        "error": None,
+    }
+
+
 def run_build(
     payload: dict[str, Any],
     *,
@@ -304,6 +494,9 @@ def run_build(
     platform = payload.get("platform")
     requirement = payload.get("requirement")
     job_id = payload.get("jobId")
+    mode = payload.get("mode", "live")
+    if not isinstance(mode, str) or mode not in {"live", "demo"}:
+        raise ValueError("mode must be 'live' or 'demo'")
     if not isinstance(platform, str) or platform not in {"web", "mobile"}:
         raise ValueError("platform must be 'web' or 'mobile'")
     if not isinstance(requirement, str) or not requirement.strip():
@@ -325,6 +518,22 @@ def run_build(
         raise ValueError("resolved project path is outside output/")
     output_root.mkdir(parents=True, exist_ok=True)
     project_dir.mkdir(parents=False, exist_ok=False)
+
+    if mode == "demo":
+        if platform == "web":
+            return _run_web_demo(
+                requirement,
+                project_id,
+                project_dir,
+                str(parsed_id),
+                supervisor_factory,
+            )
+        return _run_mobile_demo(
+            requirement,
+            project_id,
+            project_dir,
+            str(parsed_id),
+        )
 
     if platform == "web":
         return _run_web(

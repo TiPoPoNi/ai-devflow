@@ -3,14 +3,33 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+from pathlib import Path
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, abort, jsonify, render_template_string, request, send_from_directory
 
 from orchestrator import WorkflowOutcome, run_demo_mobile, run_demo_web
 from state.project_state import ProjectState
 
 app = Flask(__name__)
 LOGGER = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parent
+OUTPUT_ROOT = (PROJECT_ROOT / "output").resolve()
+SAFE_PREVIEW_EXTENSIONS = {
+    ".html",
+    ".htm",
+    ".css",
+    ".js",
+    ".json",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".txt",
+    ".md",
+}
 
 def _serialize_state(state: ProjectState) -> dict:
     qa = state.qa_result
@@ -60,6 +79,45 @@ def _display_stages(result: dict | None, platform: str = "web") -> list[str]:
     return stages
 
 
+def _list_output_projects() -> list[dict]:
+    """Enumerate generated projects beneath output/ without exposing unsafe paths."""
+    if not OUTPUT_ROOT.is_dir():
+        return []
+    projects: list[dict] = []
+    for entry in sorted(OUTPUT_ROOT.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+            continue
+        resolved = entry.resolve()
+        if not resolved.is_relative_to(OUTPUT_ROOT):
+            continue
+        files = sorted(
+            p.relative_to(resolved).as_posix()
+            for p in resolved.rglob("*")
+            if p.is_file() and not p.is_symlink() and p.resolve().is_relative_to(resolved) and "node_modules" not in p.parts
+        )
+        if (resolved / "App.js").is_file() or (resolved / "app.json").is_file():
+            kind = "mobile"
+        elif (resolved / "app.py").is_file() or (resolved / "server.js").is_file():
+            kind = "backend"
+        else:
+            kind = "static"
+        preview_url = (
+            f"/preview/{entry.name}/index.html"
+            if kind == "static" and (resolved / "index.html").is_file()
+            else None
+        )
+        projects.append(
+            {
+                "id": entry.name,
+                "kind": kind,
+                "file_count": len(files),
+                "files": files[:20],
+                "preview_url": preview_url,
+            }
+        )
+    return projects
+
+
 @app.get("/")
 def index():
     return render_template_string(
@@ -68,6 +126,7 @@ def index():
         requirement="",
         result=None,
         stages=_display_stages(None),
+        projects=_list_output_projects(),
         error=None,
     )
 
@@ -85,6 +144,7 @@ def demo():
             requirement=requirement,
             result=None,
             stages=_display_stages(None, platform),
+            projects=_list_output_projects(),
             error="Enter a project requirement before starting the demo.",
         ), 400
 
@@ -97,6 +157,7 @@ def demo():
             requirement=requirement,
             result=serialized,
             stages=_display_stages(serialized, platform),
+            projects=_list_output_projects(),
             error=None,
         )
     except Exception:
@@ -107,13 +168,50 @@ def demo():
             requirement=requirement,
             result=None,
             stages=_display_stages(None, platform),
+            projects=_list_output_projects(),
             error="Demo execution failed. Check the local application log for details.",
         ), 500
 
 
 @app.get("/api/status")
 def api_status():
-    return jsonify({"mode": "demo", "external_api": False})
+    return jsonify({"mode": "demo", "external_api": False, "version": "2.0"})
+
+
+@app.get("/api/projects")
+def api_projects():
+    return jsonify({"projects": _list_output_projects()})
+
+
+@app.post("/api/demo")
+def api_demo():
+    payload = request.get_json(silent=True) or {}
+    requirement = str(payload.get("requirement", "")).strip()
+    platform = str(payload.get("platform", "web")).strip().lower()
+    if platform not in {"web", "mobile"}:
+        return jsonify({"error": "platform must be 'web' or 'mobile'"}), 400
+    if not requirement:
+        return jsonify({"error": "requirement must be a non-empty string"}), 400
+    outcome = _run_demo(requirement, platform)
+    serialized = _serialize_state(outcome.state)
+    return jsonify({"passed": outcome.passed, "stages": _display_stages(serialized, platform), "state": serialized})
+
+
+@app.get("/preview/<project_id>/")
+@app.get("/preview/<project_id>/<path:filename>")
+def preview_project(project_id: str, filename: str = "index.html"):
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", project_id) or project_id in {".", ".."}:
+        abort(404)
+    project_root = (OUTPUT_ROOT / project_id).resolve()
+    if not project_root.is_relative_to(OUTPUT_ROOT) or not project_root.is_dir():
+        abort(404)
+    rel = filename.strip().lstrip("/") or "index.html"
+    target = (project_root / rel).resolve()
+    if not target.is_relative_to(project_root) or not target.is_file():
+        abort(404)
+    if target.suffix.lower() not in SAFE_PREVIEW_EXTENSIONS:
+        abort(403)
+    return send_from_directory(str(project_root), target.relative_to(project_root).as_posix())
 
 
 TEMPLATE = """
@@ -211,6 +309,25 @@ TEMPLATE = """
 {% endfor %}</pre>
       </section>
     {% endif %}
+
+    <section class="card" style="margin-top:24px">
+      <h2>Generated workspace projects (output/)</h2>
+      {% if projects %}
+        <div class="result-grid">
+          {% for proj in projects %}
+            <div class="metric">
+              <strong>{{ proj.id }}</strong>
+              <span class="notice">Type: {{ proj.kind }} · Files: {{ proj.file_count }}</span>
+              {% if proj.preview_url %}
+                <div style="margin-top:8px"><a href="{{ proj.preview_url }}" target="_blank" rel="noopener">Open static preview</a></div>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="notice">No generated projects found in output/.</p>
+      {% endif %}
+    </section>
   </main>
 </body>
 </html>
@@ -218,4 +335,4 @@ TEMPLATE = """
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=int(os.getenv("PORT", "5000")), debug=False)

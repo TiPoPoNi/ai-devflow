@@ -163,3 +163,50 @@ test('Web and Mobile jobs route correctly and preserve actual failures', async (
   assert.equal(mobile.error.type, 'MobileQAFailed');
   assert.equal(mobile.result.finalUrl, null);
 });
+
+test('build endpoint supports mode validation and GET /api/jobs lists jobs', async (t) => {
+  const seenModes = [];
+  const manager = new JobManager(testConfig(), async (job) => {
+    seenModes.push(job.mode);
+    return {
+      jobId: job.id,
+      projectId: job.projectId,
+      platform: job.platform,
+      status: 'succeeded',
+      projectPath: job.projectPath,
+      generatedFiles: ['index.html'],
+      finalUrl: null,
+      message: 'Demo completed',
+      error: null,
+    };
+  });
+  const baseUrl = await startApi(t, manager);
+
+  const invalidMode = await fetch(`${baseUrl}/api/build`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ platform: 'web', requirement: 'Build counter', mode: 'fast' }),
+  });
+  assert.equal(invalidMode.status, 400);
+  assert.equal((await invalidMode.json()).error.code, 'INVALID_MODE');
+
+  const demoBuild = await fetch(`${baseUrl}/api/build`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ platform: 'web', requirement: 'Build counter', mode: 'demo' }),
+  });
+  assert.equal(demoBuild.status, 202);
+  const demoBody = await demoBuild.json();
+  assert.equal(demoBody.data.mode, 'demo');
+
+  const completed = await waitForStatus(baseUrl, demoBody.data.jobId, 'succeeded');
+  assert.equal(completed.mode, 'demo');
+  assert.deepEqual(seenModes, ['demo']);
+
+  const listResponse = await fetch(`${baseUrl}/api/jobs`);
+  assert.equal(listResponse.status, 200);
+  const listBody = await listResponse.json();
+  assert.equal(listBody.success, true);
+  assert.equal(listBody.data.length, 1);
+  assert.equal(listBody.data[0].id, demoBody.data.jobId);
+});

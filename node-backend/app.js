@@ -31,9 +31,13 @@ function createApp({ config = loadConfig(), jobManager = new JobManager(config) 
   });
 
   app.post('/api/build', (request, response, next) => {
-    const { platform, requirement } = request.body || {};
+    const { platform, requirement, mode = 'live' } = request.body || {};
     if (platform !== 'web' && platform !== 'mobile') {
       response.status(400).json({ success: false, error: { code: 'INVALID_PLATFORM', message: "platform must be 'web' or 'mobile'." } });
+      return;
+    }
+    if (mode !== 'live' && mode !== 'demo') {
+      response.status(400).json({ success: false, error: { code: 'INVALID_MODE', message: "mode must be 'live' or 'demo'." } });
       return;
     }
     if (typeof requirement !== 'string' || !requirement.trim()) {
@@ -45,12 +49,13 @@ function createApp({ config = loadConfig(), jobManager = new JobManager(config) 
       return;
     }
     try {
-      const job = jobManager.submit({ platform, requirement: requirement.trim() });
+      const job = jobManager.submit({ platform, requirement: requirement.trim(), mode });
       response.status(202).json({
         success: true,
         data: {
           jobId: job.id,
           status: job.status,
+          mode: job.mode,
           statusUrl: `/api/jobs/${job.id}`,
         },
       });
@@ -61,6 +66,10 @@ function createApp({ config = loadConfig(), jobManager = new JobManager(config) 
       }
       next(error);
     }
+  });
+
+  app.get('/api/jobs', (_request, response) => {
+    response.status(200).json({ success: true, data: jobManager.list() });
   });
 
   app.get('/api/jobs/:jobId', (request, response) => {

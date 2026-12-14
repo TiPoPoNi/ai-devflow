@@ -167,11 +167,13 @@ function runPythonBuild(job, config, { onLog = () => {}, onProgress = () => {}, 
     child.stdin.on('error', (error) => {
       if (!settled) finish(new Error(`Could not send request to Python bridge: ${sanitizeLog(error.message)}`));
     });
-    child.stdin.end(JSON.stringify({
+    const payload = {
       jobId: job.id,
       platform: job.platform,
       requirement: job.requirement,
-    }));
+    };
+    if (job.mode) payload.mode = job.mode;
+    child.stdin.end(JSON.stringify(payload));
   });
 }
 

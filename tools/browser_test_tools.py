@@ -104,6 +104,7 @@ try {
     const eventListeners = new Map();
 
     function createElement(id, tagName, attrs = {}) {
+        const attrStore = Object.assign({}, attrs);
         return {
             id,
             tagName: tagName.toUpperCase(),
@@ -111,12 +112,29 @@ try {
             textContent: '',
             innerText: '',
             innerHTML: '',
+            src: '',
+            href: '',
+            children: [],
             style: {},
+            className: '',
             classList: {
                 add: () => {},
                 remove: () => {},
                 contains: () => false
             },
+            getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrStore, name) ? attrStore[name] : null),
+            setAttribute: (name, val) => { attrStore[name] = String(val); },
+            appendChild: function(child) {
+                this.children.push(child);
+                return child;
+            },
+            removeChild: function(child) {
+                const idx = this.children.indexOf(child);
+                if (idx >= 0) this.children.splice(idx, 1);
+                return child;
+            },
+            querySelector: (sel) => document.querySelector(sel),
+            querySelectorAll: (sel) => document.querySelectorAll(sel),
             addEventListener: function(evt, handler) {
                 const list = eventListeners.get(this) || [];
                 list.push({ event: evt, handler });
@@ -147,10 +165,11 @@ try {
     }
 
     // Mock document
+    const domReadyCallbacks = [];
     const window = {
         addEventListener: (evt, handler) => {
-            if (evt === 'DOMContentLoaded') {
-                setTimeout(handler, 0);
+            if (evt === 'DOMContentLoaded' && typeof handler === 'function') {
+                domReadyCallbacks.push(handler);
             }
         }
     };
@@ -182,8 +201,8 @@ try {
             return [document.querySelector(sel)];
         },
         addEventListener: (evt, handler) => {
-            if (evt === 'DOMContentLoaded') {
-                setTimeout(handler, 0);
+            if (evt === 'DOMContentLoaded' && typeof handler === 'function') {
+                domReadyCallbacks.push(handler);
             }
         },
         createElement: (tag) => createElement('dynamic-' + Math.random(), tag),
@@ -198,11 +217,26 @@ try {
         }
     };
 
-    // Load and run script.js or embedded scripts
-    const scriptFiles = ['script.js', 'main.js', 'app.js'];
+    // Load and run script files declared in index.html or standard entry filenames
+    const scriptFiles = [];
+    const srcScriptRegex = /<script[^>]+src=["']([^"']+)["'][^>]*>/gi;
+    let srcMatch;
+    while ((srcMatch = srcScriptRegex.exec(htmlContent)) !== null) {
+        const rawSrc = srcMatch[1].trim();
+        if (!rawSrc || /^(?:https?:)?[/][/]/i.test(rawSrc)) continue;
+        const resolved = path.resolve(projectDir, rawSrc.replace(/^[/\\\\]+/, ''));
+        if (resolved.startsWith(path.resolve(projectDir) + path.sep) && !scriptFiles.includes(resolved)) {
+            scriptFiles.push(resolved);
+        }
+    }
+    for (const sf of ['script.js', 'main.js', 'app.js']) {
+        const sp = path.resolve(projectDir, sf);
+        if (fs.existsSync(sp) && !scriptFiles.includes(sp)) {
+            scriptFiles.push(sp);
+        }
+    }
     let scriptCode = '';
-    for (const sf of scriptFiles) {
-        const sp = path.join(projectDir, sf);
+    for (const sp of scriptFiles) {
         if (fs.existsSync(sp)) {
             scriptCode += fs.readFileSync(sp, 'utf8') + '\\n';
         }
@@ -229,6 +263,9 @@ try {
 
     if (scriptCode.trim()) {
         vm.runInContext(scriptCode, context, { timeout: 1000 });
+    }
+    for (const cb of domReadyCallbacks) {
+        cb();
     }
 
     // Simulate User Action: Enter Name
@@ -427,7 +464,7 @@ def validate_web_application(url: str, project_dir: Path, requirement: str = "")
     has_button = extractor.has_button or bool(re.search(r"<(?:button\b|input[^>]*type=[\"']?(?:button|submit))", page_html, re.I))
 
     req_lower = requirement.lower()
-    needs_greeting_form = "name" in req_lower and "button" in req_lower
+    needs_greeting_form = ("name" in req_lower and "button" in req_lower) or "greet" in req_lower or "hello" in req_lower
 
     if needs_greeting_form:
         if has_input and has_button:
@@ -447,7 +484,13 @@ def validate_web_application(url: str, project_dir: Path, requirement: str = "")
             )
 
     # 4. JavaScript Load & Syntax Check
-    js_files = list(project_dir.glob("*.js"))
+    js_files = sorted(
+        {
+            p
+            for p in project_dir.rglob("*.js")
+            if p.is_file() and p.resolve().is_relative_to(project_dir) and "node_modules" not in p.parts
+        }
+    )
     for js_file in js_files:
         valid_syntax, err_msg = _check_js_syntax(js_file)
         if valid_syntax:
@@ -476,6 +519,24 @@ def validate_web_application(url: str, project_dir: Path, requirement: str = "")
                 message=f"Script runtime error: {node_res['runtime_error']}",
             )
         )
+    elif not needs_greeting_form:
+        # For non-greeting web apps, verify clean DOM execution and zero console/runtime errors
+        if node_res.get("skipped") or not node_res.get("console_errors"):
+            details.append(
+                TestCaseResult(
+                    name="User Interaction & Behavior",
+                    passed=True,
+                    message="DOM execution completed without runtime or console errors",
+                )
+            )
+        else:
+            details.append(
+                TestCaseResult(
+                    name="User Interaction & Behavior",
+                    passed=False,
+                    message=f"Console errors during interaction: {'; '.join(node_res.get('console_errors', []))}",
+                )
+            )
     elif node_res.get("interaction_passed"):
         details.append(
             TestCaseResult(

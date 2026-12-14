@@ -65,15 +65,22 @@ class LocalServerManager:
     def is_running(self) -> bool:
         return self._running and self.httpd is not None
 
-    def start(self, port: int = 8000) -> int:
+    def start(self, port: int = 8000, serve_dir: Path | None = None) -> int:
         """Start background HTTP server if not already running."""
         with self._lock:
+            if serve_dir is not None:
+                self.serve_dir = serve_dir.resolve()
             if self._running and self.httpd is not None and self.port is not None:
                 return self.port
 
             actual_port = find_free_port(port)
             self.port = actual_port
-            handler_factory = functools.partial(QuietHTTPRequestHandler, directory=str(self.serve_dir))
+            manager = self
+
+            def handler_factory(*args: object, **kwargs: object) -> QuietHTTPRequestHandler:
+                kwargs["directory"] = str(manager.serve_dir)
+                return QuietHTTPRequestHandler(*args, **kwargs)
+
             self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", actual_port), handler_factory)
 
             self.server_thread = threading.Thread(
@@ -156,7 +163,7 @@ class ApplicationExecutor:
                 ),
             )
 
-        port = self.server_manager.start()
+        port = self.server_manager.start(serve_dir=project_dir.parent)
         running_url = f"http://127.0.0.1:{port}/{project_name}/"
         return ExecutionResult(
             status=StageStatus.PASS,
@@ -169,9 +176,14 @@ class ApplicationExecutor:
 
     def _start_backend_process(self, command: list[str], project_dir: Path, project_name: str) -> ExecutionResult:
         try:
+            port = find_free_port(5001)
+            env = os.environ.copy()
+            env["PORT"] = str(port)
+            env["FLASK_RUN_PORT"] = str(port)
             proc = subprocess.Popen(
                 command,
                 cwd=str(project_dir),
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -196,7 +208,15 @@ class ApplicationExecutor:
                         suggested_action="Fix imports, dependencies, or port conflicts.",
                     ),
                 )
-            running_url = "http://127.0.0.1:5000/"
+            active_port = port
+            for candidate_port in (port, 5000):
+                try:
+                    with socket.create_connection(("127.0.0.1", candidate_port), timeout=0.3):
+                        active_port = candidate_port
+                        break
+                except OSError:
+                    continue
+            running_url = f"http://127.0.0.1:{active_port}/"
             return ExecutionResult(
                 status=StageStatus.PASS,
                 app_type="backend",
@@ -218,3 +238,17 @@ class ApplicationExecutor:
                     suggested_action="Check backend startup command and system dependencies.",
                 ),
             )
+
+    def stop_all(self) -> None:
+        """Terminate all tracked backend subprocesses."""
+        for proc in self.backend_processes:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        self.backend_processes.clear()

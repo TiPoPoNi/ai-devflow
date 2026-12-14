@@ -44,17 +44,43 @@ The default provider uses `TARGET_URL` and `TARGET_MODEL`, configured in `.env` 
 ## Run the Dashboard
 
 ```powershell
-cd "C:\Users\prath\Downloads\ai_dev_agents (2)"
 .\.venv\Scripts\Activate.ps1
 python app.py
 ```
 
-Open `http://127.0.0.1:5000/`. The dashboard executes deterministic Web or Mobile demo stages and makes no provider calls.
+Open `http://127.0.0.1:5000/`. The dashboard executes deterministic Web or Mobile demo stages (`POST /demo`, `POST /api/demo`), makes no provider calls, lists workspace artifacts via `GET /api/projects`, and serves read-only static previews via `/preview/<project_id>/`.
+
+## Run the Node.js API Backend
+
+```powershell
+cd node-backend
+npm install
+npm start
+```
+
+The Express API exposes `GET /api/health`, `POST /api/build` (accepting `"mode": "live"` or `"mode": "demo"`), `GET /api/jobs`, and `GET /api/jobs/:jobId`.
+
+## GitHub Pages Showcase
+
+A static GitHub Pages showcase and interactive deterministic 2.0 simulator lives under `docs/`, with automated deployment configured in `.github/workflows/pages.yml`.
 
 ## Run Demo Mode
 
 ```powershell
 python demo_mode.py
+```
+
+## Unified CLI (`ai-devflow` / `devflow`)
+
+The unified CLI entry point in `cli.py` (`pyproject.toml` scripts: `ai-devflow`, `devflow`) supports:
+
+```powershell
+ai-devflow status
+ai-devflow demo
+ai-devflow run --demo --platform web --requirement "Build a counter"
+ai-devflow dashboard --port 5000
+ai-devflow api --port 3000
+ai-devflow test
 ```
 
 ## Run the Interactive CLI
